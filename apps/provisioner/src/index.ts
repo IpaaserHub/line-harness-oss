@@ -20,6 +20,7 @@ import {
   type ModuleFile,
   type WorkerBinding,
 } from './cloudflare.js';
+import { PlatformProvisionConflict, provisionPlatformInstance, readPlatformProvisionInput } from './platform-provision.js';
 
 interface Env {
   CLOUDFLARE_ACCOUNT_ID: string;
@@ -76,6 +77,7 @@ function instanceName(accountId: string): string {
 
 // ─── Auth ────────────────────────────────────────────────────────
 app.use('/provision', authGuard);
+app.use('/platform/provision', authGuard);
 app.use('/deprovision', authGuard);
 app.use('/status/*', authGuard);
 
@@ -95,13 +97,54 @@ async function authGuard(
 
 app.get('/health', (c) => c.json({ status: 'ok', service: 'lh-provisioner' }));
 
+/** Server-only Platform provision attempt. The caller retains its own key. */
+app.post('/platform/provision', async (c) => {
+  c.header('Cache-Control', 'no-store');
+  const input = readPlatformProvisionInput(await c.req.json<unknown>().catch(() => null));
+  if (!input) return c.json({ success: false, error: 'Invalid provision request' }, 400);
+  const env = c.env;
+  const cf = new CloudflareClient(env.CLOUDFLARE_ACCOUNT_ID, env.CLOUDFLARE_API_TOKEN);
+  try {
+    const data = await provisionPlatformInstance({
+      cf,
+      input,
+      subdomain: env.WORKERS_SUBDOMAIN,
+      timingSafeEqual,
+      deploy: async (name, databaseId, bindings, mayUpload) => {
+        const schemaSql = await fetchText(env.SCHEMA_SQL_URL, 'schema.sql');
+        await cf.queryD1(databaseId, schemaSql);
+        const { mainModule, files, clientAssetPaths } = await fetchWorkerBundle(env.WORKER_BUNDLE_URL);
+        let assetsCompletionJwt: string | undefined;
+        if (env.ASSETS_UPLOAD_ENABLED === 'true' && clientAssetPaths.length > 0) {
+          const baseUrl = env.WORKER_BUNDLE_URL.replace(/\/[^/]+$/, '');
+          const assets = await fetchClientAssets(`${baseUrl}/client`, clientAssetPaths);
+          assetsCompletionJwt = await cf.uploadAssets(name, assets);
+        }
+        // The legacy optional IMAGES bucket is shared by existing instances.
+        // Do not attach it to new Platform Workers before image isolation lands.
+        if (!(await mayUpload())) return false;
+        await cf.deployWorker(name, files, mainModule, bindings, { assetsCompletionJwt });
+        return true;
+      },
+    });
+    return c.json({ success: true, data });
+  } catch (err) {
+    if (err instanceof PlatformProvisionConflict) {
+      return c.json({ success: false, error: 'The Platform instance cannot be reconciled' }, 409);
+    }
+    // Cloudflare errors and fetch/parser exceptions can include provider
+    // response text. Never log, or return, request credentials or that text.
+    return c.json({ success: false, error: 'Could not provision the LINE workspace' }, 502);
+  }
+});
+
 /**
  * POST /provision  { accountId, label? }
  * Idempotent. First call: creates D1 + Worker, returns { workerUrl, apiKey }.
  * Subsequent calls: returns { workerUrl, alreadyProvisioned: true }.
  */
 app.post('/provision', async (c) => {
-  const body = await c.req.json<{ accountId?: string; label?: string }>().catch(() => ({}));
+  const body: { accountId?: string; label?: string } = await c.req.json<{ accountId?: string; label?: string }>().catch(() => ({}));
   if (!body.accountId) {
     return c.json({ success: false, error: 'accountId is required' }, 400);
   }
@@ -176,7 +219,7 @@ app.post('/provision', async (c) => {
 
 /** POST /deprovision { accountId } — tears down the instance (e.g. on cancellation). */
 app.post('/deprovision', async (c) => {
-  const body = await c.req.json<{ accountId?: string }>().catch(() => ({}));
+  const body: { accountId?: string } = await c.req.json<{ accountId?: string }>().catch(() => ({}));
   if (!body.accountId) {
     return c.json({ success: false, error: 'accountId is required' }, 400);
   }

@@ -9,11 +9,12 @@ TKDir / YTDir のアカウントごとに、独立した L-harness インスタ�
 | メソッド | パス | 用途 |
 |---|---|---|
 | `POST` | `/provision` | アカウント用インスタンスを払い出す（冪等） |
+| `POST` | `/platform/provision` | Platformの接続用インスタンスを払い出す／途中で中断した準備を再試行 |
 | `POST` | `/deprovision` | インスタンスを削除 |
 | `GET` | `/status/:accountId` | プロビジョニング状態の照会 |
 | `GET` | `/health` | ヘルスチェック（認証不要） |
 
-`/provision` `/deprovision` `/status` は `Authorization: Bearer <PROVISIONER_API_KEY>` が必要。
+`/provision` `/platform/provision` `/deprovision` `/status` は `Authorization: Bearer <PROVISIONER_API_KEY>` が必要。
 
 ### `POST /provision`
 
@@ -29,6 +30,24 @@ TKDir / YTDir のアカウントごとに、独立した L-harness インスタ�
 ```
 
 `apiKey` は**初回のみ**返る。呼び出し側（TKDir / YTDir）が保存する責任を持つ。
+
+### `POST /platform/provision`
+
+Platformサーバー専用。接続ID（小文字の英数字・ハイフン、最大80文字）と、同じ接続IDの再試行で変わらないインスタンスキー（小文字の16進数64桁）を送る。`label` は任意で最大80文字。
+
+```jsonc
+// リクエスト。apiKey の値は Platform 側で生成・管理する。
+{ "accountId": "<PlatformのLINE接続ID>", "apiKey": "<64桁のインスタンスキー>", "label": "任意の表示名" }
+
+// 初回と再試行の正常応答はともに HTTP 200 で URL のみ
+{ "success": true, "data": { "workerUrl": "https://lh-p-<56桁の接続IDハッシュ>.<sub>.workers.dev" } }
+```
+
+Worker/D1の名前は `lh-p-` と、接続IDのUTF-8 SHA-256（小文字16進表現の先頭56文字）。既存のDirector用ルートが扱う名前とは長さも分離する。同じ接続用のWorkerがある場合、所有識別子とキーハッシュを照合し、足りないキー登録と `workers.dev` の公開設定だけを修復する。照合できない既存WorkerはHTTP 409で拒否する。Platform用の作成・再試行では削除は行わない。
+
+Workerバンドル・D1スキーマは既存の `WORKER_BUNDLE_URL` と `SCHEMA_SQL_URL` が指すリリースを利用する。この応答が成功しても、公式LINE側の設定や受信確認が済んだことは意味しない。ASSETSの設定は従来どおりオプトイン。旧Director用の共有R2バケットとCronはPlatform用に追加しない。
+
+ローカルでは `bun test apps/provisioner/tests/platform-provision.test.ts` で、Cloudflareをモックして初回・再試行・部分失敗・既存リソースとの分離を確認できる。
 
 ## 設定
 

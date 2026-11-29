@@ -21,6 +21,7 @@ import {
 } from '@line-crm/db';
 import { buildIntroMessage } from '../services/intro-message.js';
 import { verifyLineIdToken } from '../utils/line-id-token.js';
+import { handlePostAuthCallback, isPostAuthCallback } from './post-attribution.js';
 import type { Env } from '../index.js';
 
 const liffRoutes = new Hono<Env>();
@@ -591,6 +592,7 @@ liffRoutes.get('/auth/oauth', async (c) => {
 liffRoutes.get('/auth/callback', async (c) => {
   const code = c.req.query('code');
   const stateParam = c.req.query('state') || '';
+  if (isPostAuthCallback(stateParam)) return await handlePostAuthCallback(c, stateParam);
   const error = c.req.query('error');
 
   // Parse state (contains ref, redirect, and ad click IDs)

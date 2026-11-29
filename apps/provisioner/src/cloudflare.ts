@@ -65,12 +65,15 @@ export class CloudflareClient {
   }
 
   /** Finds a D1 database by name, or null. Used for idempotency. */
-  async findD1Database(name: string): Promise<{ uuid: string; name: string } | null> {
+  async findD1Database(name: string, requireUnique = false): Promise<{ uuid: string; name: string } | null> {
     const list = await this.request<Array<{ uuid: string; name: string }>>(
       'GET',
       `/accounts/${this.accountId}/d1/database?name=${encodeURIComponent(name)}`,
     );
-    return list.find((db) => db.name === name) ?? null;
+    if (!requireUnique) return list.find((db) => db.name === name) ?? null;
+    const matches = list.filter((db) => db.name === name);
+    if (matches.length > 1) throw new CloudflareError('Ambiguous D1 database', 409);
+    return matches[0] ?? null;
   }
 
   /** Executes SQL against a D1 database. Used to apply schema.sql. */
@@ -93,6 +96,35 @@ export class CloudflareClient {
       if (err instanceof CloudflareError && err.status === 404) return false;
       throw err;
     }
+  }
+
+  /** Read JSON metadata, not the JavaScript or multipart script download. */
+  async getWorkerBindings(scriptName: string): Promise<unknown[] | null> {
+    let settings: unknown;
+    try {
+      settings = await this.request('GET', `/accounts/${this.accountId}/workers/scripts/${scriptName}/settings`);
+    } catch (err) {
+      if (err instanceof CloudflareError && err.status === 404) return null;
+      throw err;
+    }
+    if (!settings || typeof settings !== 'object' || !('bindings' in settings) || !Array.isArray(settings.bindings)) {
+      throw new CloudflareError('Could not read Worker bindings', 502);
+    }
+    return settings.bindings;
+  }
+
+  /** Secrets can be listed by name and type, but their values are write-only. */
+  async hasWorkerSecret(scriptName: string, name: string): Promise<boolean> {
+    const entries = await this.request<Array<{ name: string; type: string }>>(
+      'GET', `/accounts/${this.accountId}/workers/scripts/${scriptName}/secrets`,
+    );
+    return entries.some((secret) => secret.name === name && secret.type === 'secret_text');
+  }
+
+  async isWorkersDevEnabled(scriptName: string): Promise<boolean> {
+    const status = await this.request<{ enabled: unknown }>('GET', `/accounts/${this.accountId}/workers/scripts/${scriptName}/subdomain`);
+    if (typeof status?.enabled !== 'boolean') throw new CloudflareError('Could not read Worker subdomain status', 502);
+    return status.enabled;
   }
 
   /**
