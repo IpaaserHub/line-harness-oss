@@ -8,6 +8,7 @@ import {
   getRandomPoolAccount,
   getPoolAccounts,
   getEntryRouteByRefCode,
+  prunePostAttributionEvidence,
 } from '@line-crm/db';
 import { processStepDeliveries } from './services/step-delivery.js';
 import { processScheduledBroadcasts, processQueuedBroadcasts } from './services/broadcast.js';
@@ -38,6 +39,8 @@ import { usersGrouped } from './routes/users-grouped.js';
 import { inbox } from './routes/inbox.js';
 import { openapi } from './routes/openapi.js';
 import { liffRoutes } from './routes/liff.js';
+import { postAttribution } from './routes/post-attribution.js';
+import { postAttributionBookingOptions } from './routes/post-attribution-booking-options.js';
 // Round 3 ルート
 import { webhooks } from './routes/webhooks.js';
 import { calendar } from './routes/calendar.js';
@@ -64,6 +67,7 @@ import { accountSettings } from './routes/account-settings.js';
 import { setup } from './routes/setup.js';
 import { autoReplies } from './routes/auto-replies.js';
 import booking from './routes/booking.js';
+import { postBookingAnalytics } from './routes/post-booking-analytics.js';
 import events from './routes/events.js';
 import { trafficPools } from './routes/traffic-pools.js';
 import { meetCallback } from './routes/meet-callback.js';
@@ -128,6 +132,8 @@ app.route('/', usersGrouped);
 app.route('/', inbox);
 app.route('/', openapi);
 app.route('/', liffRoutes);
+app.route('/', postAttribution);
+app.route('/', postAttributionBookingOptions);
 
 // Mount route groups — Round 3
 app.route('/', webhooks);
@@ -152,6 +158,7 @@ app.route('/', setup);
 app.route('/', autoReplies);
 app.route('/', trafficPools);
 app.route('/', booking);
+app.route('/', postBookingAnalytics);
 app.route('/', events);
 app.route('/', accountSettings);
 app.route('/', meetCallback);
@@ -793,6 +800,11 @@ async function scheduled(
 
   // Booking expirer — runs only on the 6h cron tick.
   if (event.cron === '0 */6 * * *') {
+    try {
+      await prunePostAttributionEvidence(env.DB, new Date());
+    } catch {
+      console.error('Failed to expire pending post attribution evidence');
+    }
     try {
       const result = await runExpirer(env.DB, {
         now: new Date(),

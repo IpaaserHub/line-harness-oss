@@ -1,4 +1,4 @@
-import { describe, expect, test, beforeEach, vi } from 'vitest';
+import { afterEach, describe, expect, test, beforeEach, vi } from 'vitest';
 import { Hono } from 'hono';
 
 // Mock @line-crm/db so we can assert on the values the route forwards to the
@@ -13,6 +13,10 @@ const dbMocks = {
   updateLineAccountFields: vi.fn(),
   updateLineAccountOrder: vi.fn(),
   deleteLineAccount: vi.fn(),
+  postAttributionSchemaReady: vi.fn(),
+  getTrafficPoolBySlug: vi.fn(),
+  createTrafficPool: vi.fn(),
+  addPoolAccount: vi.fn(),
 };
 vi.mock('@line-crm/db', () => dbMocks);
 
@@ -71,6 +75,63 @@ const fakeAccount = {
 
 beforeEach(() => {
   for (const fn of Object.values(dbMocks)) fn.mockReset();
+  dbMocks.getTrafficPoolBySlug.mockResolvedValue({ id: 'main-pool' });
+});
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe('SNSDir connection contract', () => {
+  test('returns only safe profile and detects when the required migrations or credentials are missing', async () => {
+    dbMocks.getLineAccounts.mockResolvedValue([{ ...fakeAccount, login_channel_id: '23456789', login_channel_secret: 'oauth-secret' }]);
+    dbMocks.postAttributionSchemaReady.mockResolvedValue(true).mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    const mock = vi.fn(async () => Response.json({ basicId: '@mystore', displayName: 'お店' }));
+    vi.stubGlobal('fetch', mock);
+    const app = setupApp();
+    const first = await app.request('/api/line-accounts?view=connection');
+    expect(first.headers.get('Cache-Control')).toBe('no-store');
+    expect(await first.json()).toEqual({ success: true, nativeSetup: true, trackingAvailable: true, data: [{
+      id: fakeAccount.id, channelId: fakeAccount.channel_id, name: fakeAccount.name, displayName: 'お店',
+      isActive: true, basicId: '@mystore', messagingStatus: 'ready', trackingReady: true,
+    }] });
+    const oldSchema = await app.request('/api/line-accounts?view=connection');
+    expect(await oldSchema.json()).toMatchObject({ trackingAvailable: false, data: [{ trackingReady: false }] });
+    mock.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+    const unavailable = await app.request('/api/line-accounts?view=connection');
+    expect(await unavailable.json()).toMatchObject({ data: [{ messagingStatus: 'unavailable', trackingReady: false }] });
+  });
+
+  test('validates account and long-lived Messaging API token before SNSDir creation and rotation', async () => {
+    dbMocks.createLineAccount.mockResolvedValue(fakeAccount);
+    dbMocks.getLineAccountById.mockResolvedValue(fakeAccount);
+    dbMocks.updateLineAccount.mockResolvedValue(fakeAccount);
+    let issuingChannel = '999999999';
+    const provider = vi.fn(async (url: string, request: RequestInit) => {
+      expect(request.redirect).toBe('manual');
+      if (url.endsWith('/v2/oauth/verify')) {
+        expect((request.body as URLSearchParams).get('access_token')).toBe(fakeAccount.channel_access_token);
+        return Response.json({ client_id: issuingChannel });
+      }
+      return Response.json({ basicId: '@mystore' });
+    });
+    vi.stubGlobal('fetch', provider);
+    const app = setupApp();
+    const req = { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+      channelId: fakeAccount.channel_id, name: fakeAccount.name,
+      channelAccessToken: fakeAccount.channel_access_token, channelSecret: fakeAccount.channel_secret, validateMessagingApi: true,
+    }) };
+    const invalid = await app.request('/api/line-accounts', { ...req, method: 'POST' });
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toEqual({ success: false, error: 'INVALID_MESSAGING_CREDENTIALS' });
+    expect(dbMocks.createLineAccount).not.toHaveBeenCalled();
+    issuingChannel = fakeAccount.channel_id;
+    const created = await app.request('/api/line-accounts', { ...req, method: 'POST' });
+    expect(created.status).toBe(201);
+    expect(await created.json()).not.toHaveProperty('data.channelAccessToken');
+    const rotated = await app.request(`/api/line-accounts/${fakeAccount.id}`, { ...req, method: 'PUT' });
+    expect(rotated.status).toBe(200);
+    expect(await rotated.json()).not.toHaveProperty('data.channelSecret');
+    expect(dbMocks.updateLineAccount).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('POST /api/line-accounts', () => {

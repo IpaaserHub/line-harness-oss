@@ -18,10 +18,15 @@ import {
   addTagToFriend,
   getEntryRouteByRefCode,
   getMessageTemplateById,
+  POST_ATTRIBUTION_WINDOW_MS,
+  recordSignedPostFirstFollow,
 } from '@line-crm/db';
 import type { EntryRoute } from '@line-crm/db';
 import { fireEvent } from '../services/event-bus.js';
 import { buildMessage, expandVariables } from '../services/step-delivery.js';
+import { requireRole } from '../middleware/role-guard.js';
+import { isWebhookProofNonce, readWebhookProof, storeWebhookProof, webhookProofAccount } from '../services/webhook-proof.js';
+import { timingSafeEqual } from '../utils/timing-safe.js';
 import type { Env } from '../index.js';
 
 const webhook = new Hono<Env>();
@@ -31,8 +36,33 @@ const webhook = new Hono<Env>();
 // bursty batched deliveries (~100 events × ~5 KB) while still well below the
 // 128 MB Cloudflare Workers memory ceiling.
 const MAX_WEBHOOK_BODY_SIZE = 1024 * 1024; // 1 MiB
+const LINE_USER_ID = /^U[0-9a-f]{32}$/i;
+const MAX_FOLLOW_TIME_DRIFT_MS = 60_000;
+
+function isNewFollow(event: WebhookEvent): boolean {
+  if (!('follow' in event) || typeof event.follow !== 'object' || event.follow === null) return false;
+  return 'isUnblocked' in event.follow && event.follow.isUnblocked === false;
+}
+
+webhook.get('/api/platform/webhook-proof/:nonce', requireRole('owner'), async (c) => {
+  c.header('Cache-Control', 'no-store');
+  const nonce = c.req.param('nonce');
+  const unavailable = () => c.json({ success: false, error: 'WEBHOOK_PROOF_UNAVAILABLE' }, 404);
+  if (!isWebhookProofNonce(nonce)) return unavailable();
+
+  try {
+    const channelId = await readWebhookProof(c.env.DB, nonce);
+    return channelId ? c.json({ success: true, data: { channelId } }) : unavailable();
+  } catch {
+    console.error('Unable to read LINE webhook proof');
+    return c.json({ success: false, error: 'WEBHOOK_PROOF_UNAVAILABLE' }, 503);
+  }
+});
 
 webhook.post('/webhook', async (c) => {
+  const candidateNonce = c.req.query('snsdir_verify');
+  const proofNonce = isWebhookProofNonce(candidateNonce)
+    && new URL(c.req.url).search === `?snsdir_verify=${candidateNonce}` ? candidateNonce : null;
   // Pre-read size guard: reject before reading the body if Content-Length is oversized.
   const contentLengthHeader = c.req.header('Content-Length');
   if (contentLengthHeader) {
@@ -61,6 +91,7 @@ webhook.post('/webhook', async (c) => {
   const LINE_SIGNATURE_LENGTH = 44;
   if (signature.length !== LINE_SIGNATURE_LENGTH) {
     console.error('Missing or malformed LINE signature');
+    if (proofNonce) return c.json({ status: 'unauthorized' }, 401);
     return c.json({ status: 'ok' }, 200);
   }
 
@@ -72,6 +103,8 @@ webhook.post('/webhook', async (c) => {
   // Slow path: iterate DB-registered accounts for genuinely multi-account installs.
   let channelAccessToken = c.env.LINE_CHANNEL_ACCESS_TOKEN;
   let matchedAccountId: string | null = null;
+  let trackingAccountId: string | null = null;
+  let proofAccount: ReturnType<typeof webhookProofAccount> = undefined;
   let valid = false;
 
   const envSecret = c.env.LINE_CHANNEL_SECRET;
@@ -79,12 +112,13 @@ webhook.post('/webhook', async (c) => {
     valid = await verifySignature(envSecret, rawBody, signature);
     if (valid) {
       const accounts = await getLineAccounts(db);
-      const main = accounts.find(
-        (a) => a.is_active && a.channel_secret === envSecret,
-      );
+      const matches = accounts.filter((a) => a.is_active && timingSafeEqual(a.channel_secret, envSecret));
+      const main = matches[0];
       if (main) {
         channelAccessToken = main.channel_access_token;
         matchedAccountId = main.id;
+        trackingAccountId = matches.length === 1 ? main.id : null;
+        if (proofNonce) proofAccount = webhookProofAccount(accounts, envSecret);
       }
     }
   }
@@ -93,11 +127,14 @@ webhook.post('/webhook', async (c) => {
     const accounts = await getLineAccounts(db);
     for (const account of accounts) {
       if (!account.is_active) continue;
-      if (envSecret && account.channel_secret === envSecret) continue; // already tried via fast path
+      if (envSecret && timingSafeEqual(account.channel_secret, envSecret)) continue; // already tried via fast path
       const isValid = await verifySignature(account.channel_secret, rawBody, signature);
       if (isValid) {
         channelAccessToken = account.channel_access_token;
         matchedAccountId = account.id;
+        const matchingAccounts = accounts.filter((a) => a.is_active && timingSafeEqual(a.channel_secret, account.channel_secret));
+        trackingAccountId = matchingAccounts.length === 1 ? account.id : null;
+        if (proofNonce) proofAccount = webhookProofAccount(accounts, account.channel_secret);
         valid = true;
         break;
       }
@@ -106,6 +143,7 @@ webhook.post('/webhook', async (c) => {
 
   if (!valid) {
     console.error('Invalid LINE signature');
+    if (proofNonce) return c.json({ status: 'unauthorized' }, 401);
     return c.json({ status: 'ok' }, 200);
   }
 
@@ -117,11 +155,34 @@ webhook.post('/webhook', async (c) => {
     return c.json({ status: 'ok' }, 200);
   }
 
+  if (proofNonce && proofAccount && Array.isArray(body?.events) && body.events.length === 0
+    && typeof body.destination === 'string' && LINE_USER_ID.test(body.destination)) {
+    // LINE signs the body, not the query nonce. The nonce correlates this receipt with the
+    // caller's authenticated LINE webhook test. No destination, signature, or body is stored.
+    c.executionCtx.waitUntil(storeWebhookProof(db, proofNonce, proofAccount).catch(() => {
+      console.error('Unable to store LINE webhook proof');
+    }));
+    return c.json({ status: 'ok' }, 200);
+  }
+
   const lineClient = new LineClient(channelAccessToken);
 
   // 非同期処理 — LINE は ~1s 以内のレスポンスを要求
   const processingPromise = (async () => {
     for (const event of body.events) {
+      const now = Date.now();
+      if (trackingAccountId && event.type === 'follow' && event.mode === 'active' && isNewFollow(event)
+        && event.source.type === 'user' && LINE_USER_ID.test(event.source.userId)
+        && Number.isSafeInteger(event.timestamp) && event.timestamp >= now - POST_ATTRIBUTION_WINDOW_MS
+        && event.timestamp <= now + MAX_FOLLOW_TIME_DRIFT_MS) {
+        try {
+          await recordSignedPostFirstFollow(db, trackingAccountId, event.source.userId, event.timestamp);
+        } catch {
+          // An older D1 may not have the additive tracking migration yet.
+          // Keep pre-existing LINE reception and messaging independent of it.
+          console.error('Unable to store signed post attribution follow');
+        }
+      }
       try {
         await handleEvent(db, lineClient, event, channelAccessToken, matchedAccountId, c.env.WORKER_URL || new URL(c.req.url).origin, c.env.LIFF_URL, c.env.IMAGES);
       } catch (err) {

@@ -7,10 +7,13 @@ import {
   updateLineAccountFields,
   updateLineAccountOrder,
   deleteLineAccount,
+  postAttributionSchemaReady,
 } from '@line-crm/db';
 import type { LineAccount as DbLineAccount } from '@line-crm/db';
 import { requireRole } from '../middleware/role-guard.js';
 import type { Env } from '../index.js';
+import { readMessagingConnection, verifyMessagingCredentials } from '../services/messaging-connection.js';
+import { hasLinePostLogin } from './post-attribution.js';
 
 const lineAccounts = new Hono<Env>();
 
@@ -67,6 +70,27 @@ lineAccounts.get('/api/line-accounts', async (c) => {
   try {
     const db = c.env.DB;
     const items = await getLineAccounts(db);
+
+    if (c.req.query('view') === 'connection') {
+      c.header('Cache-Control', 'no-store');
+      const trackingAvailable = await postAttributionSchemaReady(db);
+      const data = await Promise.all(items.map(async (item) => {
+        const messaging = item.is_active
+          ? await readMessagingConnection(item.channel_access_token)
+          : { status: 'unconfigured' as const };
+        return {
+          id: item.id,
+          channelId: item.channel_id,
+          name: item.name,
+          displayName: (messaging.status === 'ready' && messaging.displayName) || item.name,
+          isActive: Boolean(item.is_active),
+          basicId: messaging.status === 'ready' ? messaging.basicId : null,
+          messagingStatus: messaging.status,
+          trackingReady: trackingAvailable && messaging.status === 'ready' && hasLinePostLogin(item),
+        };
+      }));
+      return c.json({ success: true, nativeSetup: true, trackingAvailable, data });
+    }
 
     // Get stats for all accounts in parallel
     const results = await Promise.all(
@@ -228,6 +252,7 @@ lineAccounts.post('/api/line-accounts', requireRole('owner'), async (c) => {
       name: string;
       channelAccessToken: string;
       channelSecret: string;
+      validateMessagingApi?: boolean;
       loginChannelId?: string | null;
       loginChannelSecret?: string | null;
       liffId?: string | null;
@@ -241,6 +266,12 @@ lineAccounts.post('/api/line-accounts', requireRole('owner'), async (c) => {
         { success: false, error: 'channelId, name, channelAccessToken, and channelSecret are required' },
         400,
       );
+    }
+
+    if (body.validateMessagingApi === true) {
+      const result = await verifyMessagingCredentials(body.channelId, body.channelAccessToken, body.channelSecret);
+      if (result === 'invalid') return c.json({ success: false, error: 'INVALID_MESSAGING_CREDENTIALS' }, 400);
+      if (result === 'unavailable') return c.json({ success: false, error: 'MESSAGING_VERIFICATION_UNAVAILABLE' }, 503);
     }
 
     // Optional fields: empty string from UI = "not provided" → store NULL.
@@ -298,7 +329,7 @@ lineAccounts.post('/api/line-accounts', requireRole('owner'), async (c) => {
       console.error('[line-accounts] failed to auto-enroll into main pool', err);
     }
 
-    return c.json({ success: true, data: serializeLineAccountFull(account) }, 201);
+    return c.json({ success: true, data: body.validateMessagingApi ? serializeLineAccount(account) : serializeLineAccountFull(account) }, 201);
   } catch (err) {
     // D1 surfaces UNIQUE-constraint violations as a thrown error. Surface
     // those as 409 so idempotent callers (e.g. create-line-harness retry
@@ -489,6 +520,7 @@ lineAccounts.put('/api/line-accounts/:id', requireRole('owner'), async (c) => {
       name?: string;
       channelAccessToken?: string;
       channelSecret?: string;
+      validateMessagingApi?: boolean;
       loginChannelId?: string | null;
       loginChannelSecret?: string | null;
       liffId?: string | null;
@@ -499,6 +531,14 @@ lineAccounts.put('/api/line-accounts/:id', requireRole('owner'), async (c) => {
       ogDefaultImageUrl?: string | null;
       ogDefaultDescription?: string | null;
     }>();
+
+    if (body.validateMessagingApi === true) {
+      const target = await getLineAccountById(c.env.DB, id);
+      if (!target) return c.json({ success: false, error: 'LINE_ACCOUNT_NOT_FOUND' }, 404);
+      const result = await verifyMessagingCredentials(target.channel_id, body.channelAccessToken, body.channelSecret);
+      if (result === 'invalid') return c.json({ success: false, error: 'INVALID_MESSAGING_CREDENTIALS' }, 400);
+      if (result === 'unavailable') return c.json({ success: false, error: 'MESSAGING_VERIFICATION_UNAVAILABLE' }, 503);
+    }
 
     const country = normalizeOptionalString(body.country);
     const role = normalizeOptionalString(body.role);
@@ -579,7 +619,7 @@ lineAccounts.put('/api/line-accounts/:id', requireRole('owner'), async (c) => {
       }
     }
 
-    return c.json({ success: true, data: serializeLineAccountFull(updated) });
+    return c.json({ success: true, data: body.validateMessagingApi ? serializeLineAccount(updated) : serializeLineAccountFull(updated) });
   } catch (err) {
     console.error('PUT /api/line-accounts/:id error:', err);
     return c.json({ success: false, error: 'Internal server error' }, 500);
