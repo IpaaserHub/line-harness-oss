@@ -106,6 +106,9 @@ export async function provisionPlatformInstance({ cf, input, subdomain, deploy, 
   if (didUpload || !(await cf.hasWorkerSecret(name, API_KEY_BINDING))) {
     await cf.putWorkerSecret(name, API_KEY_BINDING, input.apiKey);
   }
-  if (!(await cf.isWorkersDevEnabled(name))) await cf.enableWorkersDev(name);
+  if (!(await cf.isWorkersDevEnabled(name))) {
+    // The long Platform name fits the stable URL but not Cloudflare's preview URLs.
+    await cf.enableWorkersDev(name, { previewsEnabled: false });
+  }
   return { workerUrl };
 }

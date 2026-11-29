@@ -269,9 +269,10 @@ export class CloudflareClient {
   }
 
   /** Enables the workers.dev subdomain route for a script. */
-  async enableWorkersDev(scriptName: string): Promise<void> {
+  async enableWorkersDev(scriptName: string, { previewsEnabled }: { previewsEnabled?: boolean } = {}): Promise<void> {
     await this.request('POST', `/accounts/${this.accountId}/workers/scripts/${scriptName}/subdomain`, {
       enabled: true,
+      previews_enabled: previewsEnabled,
     });
   }
 

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { createHash } from 'node:crypto';
+import { CloudflareClient } from '../src/cloudflare.ts';
 import app from '../src/index.ts';
 
 const accountId = 'n790k15x3k49cxf8frchx4pwps13chbf';
@@ -23,6 +24,8 @@ const cfBase = '/client/v4/accounts/fixture-account';
 const settingsPath = `/workers/scripts/${name}/settings`;
 const secretsPath = `/workers/scripts/${name}/secrets`;
 const subdomainPath = `/workers/scripts/${name}/subdomain`;
+const legacyName = 'lh-legacy-fixture';
+const legacySubdomainPath = `/workers/scripts/${legacyName}/subdomain`;
 const scriptPath = `/workers/scripts/${name}`;
 const usualBindings = [
   { type: 'd1', name: 'DB', id: 'fixture-db' },
@@ -108,10 +111,14 @@ beforeEach(() => {
     }
     if (path === subdomainPath && method === 'GET') return result({ enabled: state.enabled, previews_enabled: false });
     if (path === subdomainPath && method === 'POST') {
-      expect(JSON.parse(String(init?.body))).toEqual({ enabled: true });
+      expect(JSON.parse(String(init?.body))).toEqual({ enabled: true, previews_enabled: false });
       if (state.errorAt === 'subdomain') return failure(502);
       state.enabled = true;
       return result({ enabled: true, previews_enabled: false });
+    }
+    if (path === legacySubdomainPath && method === 'POST') {
+      expect(JSON.parse(String(init?.body))).toEqual({ enabled: true });
+      return result({ enabled: true });
     }
     throw new Error(`Unexpected fixture request ${method} ${path}`);
   }) as typeof fetch;
@@ -129,6 +136,12 @@ const provision = (body: unknown = { accountId, apiKey: requestKey, label: 'LINE
 const writePaths = () => state.requests.filter(({ method }) => ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method));
 const expectedResult = { success: true, data: { workerUrl } };
 
+it('keeps the original workers.dev API body for legacy callers', async () => {
+  const cf = new CloudflareClient(env.CLOUDFLARE_ACCOUNT_ID, env.CLOUDFLARE_API_TOKEN);
+  await cf.enableWorkersDev(legacyName);
+  expect(writePaths()).toEqual([{ method: 'POST', path: legacySubdomainPath }]);
+});
+
 describe('server-only Platform provisioning', () => {
   it('rejects wrong or unconfigured service authentication before calling Cloudflare', async () => {
     expect((await provision(undefined, requestKey)).status).toBe(401);
@@ -145,7 +158,7 @@ describe('server-only Platform provisioning', () => {
     expect(state.requests).toEqual([]);
   });
 
-  it('creates a reserved D1 and Worker, saves the secret, and returns only the URL', async () => {
+  it('creates a reserved D1 and Worker, enables its stable URL without previews, and returns only the URL', async () => {
     const response = await provision();
     expect(response.status).toBe(200);
     expect(response.headers.get('Cache-Control')).toBe('no-store');
